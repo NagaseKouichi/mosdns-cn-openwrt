@@ -23,20 +23,68 @@ append_parm() {
 	procd_append_param command "$switch" "${_loctmp:-$default}"
 }
 
-add_cron() {
-	local enable
-	local auto_update
-	config_get_bool enable $1 enable
-	config_get_bool auto_update $1 auto_update
-	touch $CRON_FILE
-	sed -i '/mosdns-cn_update/d' $CRON_FILE
-	([ "$enable" = 1 ] && [ "$auto_update" = 1 ]) && echo "0 4 * * 6 /usr/share/mosdns-cn/mosdns-cn_update.sh >>/tmp/mosdns-cn_update.log 2>&1" >>$CRON_FILE
-	crontab $CRON_FILE
+append_upstream() {
+	procd_append_param command "$2" "$1"
 }
 
-del_cron() {
-	sed -i '/mosdns-cn_update/d' $CRON_FILE
-	/etc/init.d/cron restart
+UPDATE_SCRIPT=/usr/share/mosdns-cn/mosdns-cn_update.sh
+
+schedule_job() {
+	local section="$1" key="$2" task="$3" enabled period minute hour day weekday
+	config_get_bool enabled "$section" "$key" 0
+	[ "$enabled" = 1 ] || return 0
+	config_get period "$section" "${key}_period" weekly
+	config_get minute "$section" "${key}_minute" 0
+	config_get hour "$section" "${key}_hour" "$4"
+	case "$minute" in [0-9]|[0-5][0-9]) ;; *) return 1 ;; esac
+	case "$period" in
+		hourly) hour='*' ;;
+		daily|weekly|monthly)
+			case "$hour" in [0-9]|[01][0-9]|2[0-3]) ;; *) return 1 ;; esac ;;
+		*) return 1 ;;
+	esac
+	day='*'
+	weekday='*'
+	case "$period" in
+		weekly)
+			config_get weekday "$section" "${key}_weekday" 6
+			case "$weekday" in [0-6]) ;; *) return 1 ;; esac ;;
+		monthly)
+			config_get day "$section" "${key}_day" 1
+			case "$day" in [1-9]|[12][0-9]|3[01]) ;; *) return 1 ;; esac ;;
+	esac
+	printf '%s %s %s * %s %s %s # mosdns-cn:scheduled\n' \
+		"$minute" "$hour" "$day" "$weekday" "$UPDATE_SCRIPT" "$task"
+}
+
+add_cron() {
+	local enable
+	config_get_bool enable "$1" enable 0
+	[ "$enable" = 1 ] || return 0
+	schedule_job "$1" auto_update rules 4 || logger -t mosdns-cn "Invalid rule schedule"
+	schedule_job "$1" catalog_update catalog 5 || logger -t mosdns-cn "Invalid DNS list schedule"
+}
+
+sync_cron() {
+	local tmp rc
+	tmp="$(mktemp /tmp/mosdns-cron.XXXXXX)" || return 1
+	# Only replace our own jobs and the exact legacy Saturday entry.
+	if [ -f "$CRON_FILE" ]; then
+		sed -e '/ # mosdns-cn:scheduled$/d' \
+			-e '\|^0 4 \* \* 6 /usr/share/mosdns-cn/mosdns-cn_update\.sh >>/tmp/mosdns-cn_update\.log 2>&1$|d' \
+			"$CRON_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
+	fi
+	if [ "$1" = start ]; then
+		config_foreach add_cron mosdns-cn >> "$tmp"
+	fi
+	if [ ! -s "$tmp" ] && [ ! -e "$CRON_FILE" ]; then
+		rc=0
+	else
+		crontab "$tmp"
+		rc=$?
+	fi
+	rm -f "$tmp"
+	return "$rc"
 }
 
 start_instance() {
@@ -54,8 +102,8 @@ start_instance() {
 	append_parm $1 cache_size "-c"
 	append_parm $1 lazy_cache_ttl "--lazy-cache-ttl"
 	append_parm $1 lazy_cache_reply_ttl "--lazy-cache-reply-ttl"
-	config_list_foreach $1 local_upstream "procd_append_param command '--local-upstream' $2"
-	config_list_foreach $1 remote_upstream "procd_append_param command '--remote-upstream' $2"
+	config_list_foreach "$1" local_upstream append_upstream --local-upstream
+	config_list_foreach "$1" remote_upstream append_upstream --remote-upstream
 	config_list_foreach $1 local_ip "procd_append_param command '--local-ip' $2"
 	config_list_foreach $1 local_domain "procd_append_param command '--local-domain' $2"
 	config_list_foreach $1 remote_domain "procd_append_param command '--remote-domain' $2"
@@ -64,12 +112,12 @@ start_instance() {
 
 start_service() {
 	config_load mosdns-cn
-	config_foreach add_cron mosdns-cn
+	sync_cron start
 	config_foreach start_instance mosdns-cn
 }
 
 stop_service() {
-	del_cron
+	sync_cron stop
 }
 
 service_triggers() {

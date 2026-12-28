@@ -1,0 +1,946 @@
+diff --git a/main.go b/main.go
+--- a/main.go
++++ b/main.go
+@@ -55,6 +55,10 @@
+ var version = "dev/unknown"
+ 
+ type Opt struct {
++	CheckCN           string   `long:"check-cn" description:"Validate a downloaded CN GeoIP file and exit" yaml:"-"`
++	DNSCatalog        string   `long:"dns-catalog" description:"LuCI DNS directory: list, update, manual, remove or comma-separated endpoint IDs" yaml:"-"`
++	CatalogEntries    string   `long:"catalog-entries" description:"Manual DNS URLs or ID for removal" yaml:"-"`
++	CatalogSource     string   `long:"catalog-source" description:"HTTPS JSON URL for --dns-catalog update" yaml:"-"`
+ 	ConfigFile        string   `long:"config" description:"Load settings from the yaml file" yaml:"-"`
+ 	ServerAddr        string   `short:"s" long:"server" description:"Server address" yaml:"server_addr"`
+ 	CacheSize         int      `short:"c" long:"cache" description:"Cache size"  yaml:"cache_size"`
+@@ -102,6 +106,22 @@
+ 		fmt.Println(version)
+ 		os.Exit(0)
+ 	}
++	if opt.CheckCN != "" {
++		if list, _ := loadCNRanges(opt.CheckCN); list == nil {
++			fmt.Fprintln(os.Stderr, "invalid CN GeoIP file")
++			os.Exit(1)
++		}
++		return
++	}
++	if opt.DNSCatalog != "" {
++		// Keep stdout exclusively for the LuCI JSON response.
++		mlog.InfoWriter().Replace(zapcore.Lock(os.Stderr))
++		if err := runCatalog(opt.DNSCatalog); err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		return
++	}
+ 
+ 	cd() // change wd for cmd line arguments
+ 
+diff --git a/catalog.go b/catalog.go
+new file mode 100644
+--- /dev/null
++++ b/catalog.go
+@@ -0,0 +1,402 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/IrineSistiana/mosdns/v3/dispatcher/handler"
++	"github.com/IrineSistiana/mosdns/v3/dispatcher/pkg/matcher/netlist"
++	"github.com/miekg/dns"
++)
++
++const (
++	catalogURL   = "https://raw.githubusercontent.com/network-infrastructure/public-dns-servers/main/dns_servers.json"
++	catalogFile  = "/etc/mosdns-cn/servers.json"
++	catalogLimit = 512 << 10
++	batchSize    = 4
++)
++
++type provider struct {
++	Name          string
++	IPv4, IPv6    []string
++	DoH, DoT, DoQ string
++}
++
++type endpoint struct {
++	ID, Name, Protocol, IP, Address string
++	Port                            int
++	Manual                          bool
++	Region                          string
++}
++type directory struct {
++	Servers       []endpoint
++	RegionWarning bool
++	ManualWarning string
++	ManualCount   int
++	Updated       int64
++	Warning       string
++	Source        string
++	DefaultSource string
++}
++
++type catalogDocument struct {
++	Servers []provider `json:"servers"`
++	Source  string     `json:"source_url,omitempty"`
++}
++
++var safeHost = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$")
++var safePath = regexp.MustCompile("^[/a-zA-Z0-9._~-]*$")
++var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
++
++func loadCNRanges(path string) (*netlist.List, map[int]bool) {
++	list := netlist.NewList()
++	covered := make(map[int]bool)
++	geo, err := netlist.LoadGeoIPFromDAT(path, "cn")
++	valid := err == nil && len(geo.GetCidr()) > 0
++	if valid {
++		for _, block := range geo.GetCidr() {
++			bits := len(block.GetIp()) * 8
++			if (bits != 32 && bits != 128) || block.GetPrefix() == 0 || int(block.GetPrefix()) > bits {
++				valid = false
++				break
++			}
++			covered[bits] = true
++		}
++	}
++	valid = valid && netlist.LoadFromV2CIDR(list, geo.GetCidr()) == nil
++	if valid {
++		list.Sort()
++	}
++	if !valid {
++		return nil, nil
++	}
++	return list, covered
++}
++
++// Use the same CN ranges as the default OpenWrt routing rule. Only classify
++// pinned addresses: resolving a hostname here could recurse through mosdns.
++func (d *directory) setRegions(path string) {
++	if len(d.Servers) == 0 {
++		return
++	}
++	list, covered := loadCNRanges(path)
++	valid := list != nil
++	d.RegionWarning = !valid
++	for i := range d.Servers {
++		s := &d.Servers[i]
++		s.Region = "unknown"
++		ip, err := netip.ParseAddr(s.IP)
++		if err != nil {
++			continue
++		}
++		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || carrierNAT.Contains(ip) {
++			s.Region = "local"
++			continue
++		}
++		if !valid || !ip.IsGlobalUnicast() || !covered[ip.BitLen()] {
++			continue
++		}
++		if match, err := list.Match(net.IP(ip.AsSlice())); err == nil {
++			s.Region = "noncn"
++			if match {
++				s.Region = "cn"
++			}
++		}
++	}
++}
++
++func catalogEntries(providers []provider) []endpoint {
++	seen := make(map[string]bool)
++	entries := []endpoint{}
++	for _, s := range providers {
++		if len(s.Name) > 120 || strings.TrimSpace(s.Name) == "" || len(s.IPv4)+len(s.IPv6) > 32 {
++			continue
++		}
++		for _, raw := range append(append([]string(nil), s.IPv4...), s.IPv6...) {
++			ip, err := netip.ParseAddr(raw)
++			if err != nil || ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || carrierNAT.Contains(ip) {
++				continue
++			}
++			for _, service := range []struct{ scheme, addr string }{{"https", s.DoH}, {"tls", s.DoT}, {"quic", s.DoQ}} {
++				if service.addr == "" {
++					continue
++				}
++				e, err := parseEndpoint(service.addr, service.scheme, ip.String())
++				if err != nil || seen[e.Address] {
++					continue
++				}
++				seen[e.Address] = true
++				e.Name = s.Name
++				entries = append(entries, e)
++			}
++		}
++	}
++	return entries
++}
++
++func parseCatalog(data []byte) (catalogDocument, error) {
++	var doc catalogDocument
++	if len(data) > catalogLimit || json.Unmarshal(data, &doc) != nil || len(doc.Servers) > 128 {
++		return catalogDocument{}, errors.New("invalid DNS directory or size limit exceeded")
++	}
++	if n := len(catalogEntries(doc.Servers)); n == 0 || n > 512 {
++		return catalogDocument{}, errors.New("invalid endpoint count")
++	}
++	return doc, nil
++}
++
++func validCatalogSource(src string) bool {
++	u, err := url.Parse(src)
++	return err == nil && len(src) <= 2048 && u.Scheme == "https" && u.Hostname() != "" &&
++		u.User == nil && !strings.ContainsAny(src, "#\\ \t\r\n") && !strings.HasSuffix(src, "，")
++}
++
++func catalogClient() *http.Client {
++	// Check the actual destination after name resolution, including IPv6.
++	dialer := net.Dialer{Control: func(_, addr string, _ syscall.RawConn) error {
++		ap, err := netip.ParseAddrPort(addr)
++		if err != nil || !ap.Addr().Unmap().IsGlobalUnicast() {
++			return errors.New("invalid catalog destination")
++		}
++		return nil
++	}}
++	return &http.Client{
++		Transport:     &http.Transport{DialContext: dialer.DialContext},
++		Timeout:       15 * time.Second,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++}
++
++func updateCatalog(client *http.Client, src, path string) error {
++	if !validCatalogSource(src) {
++		return errors.New("expected a direct HTTPS JSON URL without credentials or fragments")
++	}
++	resp, err := client.Get(src)
++	if err != nil {
++		var urlErr *url.Error
++		if errors.As(err, &urlErr) {
++			return urlErr.Err
++		}
++		return err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return fmt.Errorf("HTTP %d", resp.StatusCode)
++	}
++	data, err := io.ReadAll(io.LimitReader(resp.Body, catalogLimit+1))
++	if err != nil {
++		return err
++	}
++	doc, err := parseCatalog(data)
++	if err != nil {
++		return err
++	}
++	// The downloaded file must never choose the source for the next update.
++	// Commit the URL and its validated entries in one atomic rename.
++	doc.Source = src
++	data, err = json.Marshal(doc)
++	if err != nil || len(data) > catalogLimit {
++		return errors.New("catalog too large to save")
++	}
++	return saveDirectoryFile(path, data)
++}
++
++func saveDirectoryFile(path string, data []byte) error {
++	tmp, err := os.CreateTemp(filepath.Dir(path), ".dns-list-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++	_, err = tmp.Write(data)
++	closeErr := tmp.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	return os.Rename(tmp.Name(), path)
++}
++
++func loadDirectory(path string) directory {
++	d := directory{Source: catalogURL, DefaultSource: catalogURL}
++	var providers []provider
++	f, err := os.Open(path)
++	if err == nil {
++		defer f.Close()
++		data, readErr := io.ReadAll(io.LimitReader(f, catalogLimit+1))
++		online, parseErr := parseCatalog(data)
++		if readErr != nil || parseErr != nil {
++			d.Warning = "invalid"
++		} else {
++			providers = online.Servers
++			if validCatalogSource(online.Source) {
++				d.Source = online.Source
++			}
++			if info, e := f.Stat(); e == nil {
++				d.Updated = info.ModTime().Unix()
++			}
++		}
++	} else if !os.IsNotExist(err) {
++		d.Warning = "invalid"
++	}
++	d.Servers = []endpoint{}
++	manual, err := readManual(manualPath(path))
++	if err != nil {
++		d.ManualWarning = err.Error()
++	}
++	seen := map[string]bool{}
++	for _, e := range manual {
++		seen[e.ID] = true
++		d.Servers = append(d.Servers, e)
++	}
++	d.ManualCount = len(manual)
++	for _, e := range catalogEntries(providers) {
++		if !seen[e.ID] {
++			d.Servers = append(d.Servers, e)
++		}
++	}
++	return d
++}
++
++type measurement struct {
++	ID                   string
++	First, Mean, Success int
++	Error                string
++}
++
++func measure(id string, forward handler.Executable) measurement {
++	m := measurement{ID: id}
++	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
++	defer cancel()
++	elapsed := time.Duration(0)
++	for i := 0; i < 3; i++ {
++		q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
++		qc := handler.NewContext(q, nil)
++		attempt, stop := context.WithTimeout(ctx, 5*time.Second)
++		start := time.Now()
++		err := forward.Exec(attempt, qc, nil)
++		duration := time.Since(start)
++		stop()
++		if err != nil {
++			m.Error = err.Error()
++			if errors.Is(err, context.DeadlineExceeded) {
++				m.Error = "timeout"
++			}
++			if len(m.Error) > 180 {
++				m.Error = m.Error[:180]
++			}
++			break
++		}
++		r := qc.R()
++		if r == nil || !r.Response || r.Truncated || r.Id != q.Id || len(r.Question) != 1 ||
++			!strings.EqualFold(r.Question[0].Name, q.Question[0].Name) || r.Question[0].Qtype != dns.TypeA {
++			m.Error = "invalid response"
++			break
++		}
++		if r.Rcode != dns.RcodeSuccess {
++			m.Error = dns.RcodeToString[r.Rcode]
++			if m.Error == "" {
++				m.Error = "DNS error"
++			}
++			break
++		}
++		found := false
++		for _, rr := range r.Answer {
++			if a, ok := rr.(*dns.A); ok && !a.A.IsUnspecified() && !a.A.IsLoopback() {
++				found = true
++				break
++			}
++		}
++		if !found {
++			m.Error = "no A record"
++			break
++		}
++		m.Success++
++		if i == 0 {
++			m.First = int(duration.Milliseconds())
++		} else {
++			elapsed += duration
++			m.Mean = int((elapsed / time.Duration(i)).Milliseconds())
++		}
++	}
++	return m
++}
++
++// Each invocation is a short-lived process. Accept only IDs in the validated
++// directory, never an arbitrary resolver URL supplied by the browser.
++func runCatalog(action string) error {
++	if action == "manual" || action == "remove" {
++		if err := changeManual(manualPath(catalogFile), action, opt.CatalogEntries); err != nil {
++			return err
++		}
++		action = "list"
++	}
++	if action == "update" {
++		src := strings.TrimSpace(opt.CatalogSource)
++		if src == "" {
++			src = loadDirectory(catalogFile).Source
++		}
++		if err := updateCatalog(catalogClient(), src, catalogFile); err != nil {
++			return err
++		}
++		action = "list"
++	}
++	d := loadDirectory(catalogFile)
++	if action == "list" {
++		d.setRegions(filepath.Join(filepath.Dir(catalogFile), "cn.dat"))
++	}
++	return catalogCommand(d, action, os.Stdout)
++}
++
++func catalogCommand(d directory, action string, out io.Writer) error {
++	if action == "list" {
++		return json.NewEncoder(out).Encode(d)
++	}
++	ids := strings.Split(action, ",")
++	if len(ids) > batchSize {
++		return errors.New("batch too large")
++	}
++	allowed := make(map[string]string)
++	for _, e := range d.Servers {
++		allowed[e.ID] = e.Address
++	}
++	forwards := make([]handler.Executable, len(ids))
++	for i, id := range ids {
++		address, ok := allowed[id]
++		if !ok {
++			return errors.New("unknown or duplicate endpoint ID")
++		}
++		delete(allowed, id)
++		args, err := initFastForwardArgs([]string{address})
++		if err != nil {
++			return err
++		}
++		forwards[i], err = newForwarder("probe", args)
++		if err != nil {
++			return err
++		}
++	}
++	results := make([]measurement, len(ids))
++	var wg sync.WaitGroup
++	for i := range ids {
++		wg.Add(1)
++		go func(i int) { defer wg.Done(); results[i] = measure(ids[i], forwards[i]) }(i)
++	}
++	wg.Wait()
++	return json.NewEncoder(out).Encode(results)
++}
+diff --git a/catalog_manual.go b/catalog_manual.go
+new file mode 100644
+--- /dev/null
++++ b/catalog_manual.go
+@@ -0,0 +1,223 @@
++package main
++
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++)
++
++const manualLimit = 256
++
++func validHost(host string) bool {
++	if len(host) > 253 || !strings.Contains(host, ".") {
++		return false
++	}
++	for _, label := range strings.Split(host, ".") {
++		if len(label) > 63 || !safeHost.MatchString(label) {
++			return false
++		}
++	}
++	return true
++}
++
++// Online providers supply the fixed IP separately. Only a local administrator
++// may add an unpinned hostname or explicitly select a LAN resolver.
++func parseEndpoint(raw, scheme, ip string) (endpoint, error) {
++	manual := scheme == ""
++	if scheme == "tls" && !strings.Contains(raw, "://") {
++		raw = "tls://" + raw
++	}
++	bad := errors.New("invalid DNS URL or hostname")
++	u, err := url.Parse(raw)
++	if err != nil || len(raw) > 1024 || strings.ContainsAny(raw, "#% \t\r\n") || u.User != nil || u.ForceQuery || strings.HasSuffix(u.Host, ":") || !safePath.MatchString(u.Path) {
++		return endpoint{}, bad
++	}
++	if u.Scheme == "doq" {
++		u.Scheme = "quic"
++	}
++	if !manual && (u.Scheme != scheme || u.RawQuery != "") {
++		return endpoint{}, bad
++	}
++	host := strings.ToLower(u.Hostname())
++	literal, litErr := netip.ParseAddr(host)
++	if litErr == nil {
++		if !manual || !literal.IsGlobalUnicast() || literal.Zone() != "" || literal.Is4In6() {
++			return endpoint{}, bad
++		}
++		host = literal.String()
++	} else if !validHost(host) || strings.ContainsAny(u.Host, "[]") {
++		return endpoint{}, bad
++	}
++	proto, def := "", "853"
++	switch u.Scheme {
++	case "https":
++		proto, def = "DoH", "443"
++		if u.Path == "" {
++			u.Path = "/dns-query"
++		}
++	case "tls":
++		proto = "DoT"
++	case "quic":
++		proto = "DoQ"
++	default:
++		return endpoint{}, errors.New("use https://, tls:// or quic://")
++	}
++	if u.Scheme != "https" {
++		if u.Path != "" && u.Path != "/" {
++			return endpoint{}, bad
++		}
++		u.Path = ""
++	}
++	port := u.Port()
++	q, err := url.ParseQuery(u.RawQuery)
++	if err != nil {
++		return endpoint{}, bad
++	}
++	for k, v := range q {
++		if (k != "netaddr" && k != "keepalive") || len(v) != 1 || v[0] == "" {
++			return endpoint{}, errors.New("only netaddr and keepalive are supported")
++		}
++	}
++	if manual {
++		ip = q.Get("netaddr")
++	}
++	if ip != "" {
++		if h, p, err := net.SplitHostPort(ip); err == nil {
++			if p == "" || (port != "" && port != p) {
++				return endpoint{}, errors.New("missing or conflicting port")
++			}
++			ip, port = h, p
++		} else if strings.HasPrefix(ip, "[") && strings.HasSuffix(ip, "]") {
++			ip = ip[1 : len(ip)-1]
++		}
++		addr, err := netip.ParseAddr(ip)
++		if err != nil || addr.Zone() != "" || addr.Is4In6() || !(addr.IsGlobalUnicast() || (manual && addr.IsLoopback())) {
++			return endpoint{}, errors.New("invalid IP address")
++		}
++		ip = addr.String()
++	}
++	if port == "" {
++		port = def
++	}
++	n, err := strconv.ParseUint(port, 10, 16)
++	if err != nil || n == 0 {
++		return endpoint{}, errors.New("port must be 1-65535")
++	}
++	port = strconv.Itoa(int(n))
++	u.Host = host
++	if strings.Contains(host, ":") {
++		u.Host = "[" + host + "]"
++	}
++	u.RawQuery = ""
++	if port != def && (ip == "" || u.Scheme == "https") {
++		u.Host = net.JoinHostPort(host, port)
++	}
++	if ip != "" {
++		// mosdns v3 gives DialAddr precedence over the URL, including its port.
++		dial := ip
++		if port != def {
++			dial = net.JoinHostPort(ip, port)
++		}
++		u.RawQuery = "netaddr=" + dial
++	} else if litErr == nil {
++		ip = host
++	}
++	if value := q.Get("keepalive"); value != "" {
++		seconds, err := strconv.ParseUint(value, 10, 32)
++		if err != nil {
++			return endpoint{}, errors.New("invalid keepalive")
++		}
++		if u.RawQuery != "" {
++			u.RawQuery += "&"
++		}
++		u.RawQuery += "keepalive=" + strconv.FormatUint(seconds, 10)
++	}
++	address := u.String()
++	if len(address) > 1024 {
++		return endpoint{}, bad
++	}
++	id := fmt.Sprintf("%x", sha256.Sum256([]byte(address)))[:16]
++	return endpoint{ID: id, Name: host, Protocol: proto, IP: ip, Address: address, Port: int(n), Manual: manual}, nil
++}
++
++func manualPath(path string) string { return filepath.Join(filepath.Dir(path), "manual-servers.txt") }
++
++func parseManual(data string) ([]endpoint, error) {
++	var entries []endpoint
++	seen := map[string]bool{}
++	for i, line := range strings.Split(data, "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" {
++			continue
++		}
++		e, err := parseEndpoint(line, "", "")
++		if err != nil {
++			return nil, fmt.Errorf("line %d: %w", i+1, err)
++		}
++		if !seen[e.ID] {
++			entries = append(entries, e)
++			seen[e.ID] = true
++		}
++		if len(entries) > manualLimit {
++			return nil, fmt.Errorf("maximum %d manual servers", manualLimit)
++		}
++	}
++	return entries, nil
++}
++
++func readManual(path string) ([]endpoint, error) {
++	f, err := os.Open(path)
++	if os.IsNotExist(err) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	data, err := io.ReadAll(io.LimitReader(f, catalogLimit+1))
++	if err != nil {
++		return nil, err
++	}
++	if len(data) > catalogLimit {
++		return nil, errors.New("manual list too large")
++	}
++	return parseManual(string(data))
++}
++
++func changeManual(path, action, input string) error {
++	if strings.TrimSpace(input) == "" || len(input) > 32768 {
++		return errors.New("expected 1-32768 bytes")
++	}
++	entries, err := readManual(path)
++	if err != nil {
++		return err
++	}
++	if action == "manual" {
++		added, err := parseManual(input)
++		if err != nil {
++			return err
++		}
++		entries = append(entries, added...)
++	}
++	seen := map[string]bool{}
++	var out strings.Builder
++	for _, e := range entries {
++		if seen[e.ID] || (action == "remove" && e.ID == input) {
++			continue
++		}
++		seen[e.ID] = true
++		fmt.Fprintln(&out, e.Address)
++	}
++	if len(seen) > manualLimit {
++		return fmt.Errorf("maximum %d manual servers", manualLimit)
++	}
++	return saveDirectoryFile(path, []byte(out.String()))
++}
+diff --git a/catalog_test.go b/catalog_test.go
+new file mode 100644
+--- /dev/null
++++ b/catalog_test.go
+@@ -0,0 +1,269 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/json"
++	"encoding/pem"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/IrineSistiana/mosdns/v3/dispatcher/pkg/utils"
++	"github.com/lucas-clemente/quic-go"
++	"github.com/miekg/dns"
++)
++
++func TestCatalogUpdate(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "list.json")
++	body := `{"source_url":"https://unexpected.example/","servers":[{"name":"Test","ipv4":["1.2.3.4","127.0.0.1","192.168.0.1","1.2.3.4"],"ipv6":["2606:4700:4700::1111","::1"],"dot":"dns.example","doh":"https://dns.example/dns-query","doq":"quic://dns.example:853"}]}`
++	if loadDirectory(path).Source != catalogURL {
++		t.Fatal("missing default URL")
++	}
++	for _, src := range []string{"http://example.org/list", "file:///etc/passwd", "https://", "https://user:pass@host/a", "https://example.org/list，", "https://example.org/#bad"} {
++		if validCatalogSource(src) {
++			t.Errorf("accepted %q", src)
++		}
++	}
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/ok" {
++			io.WriteString(w, body)
++		} else {
++			io.WriteString(w, "invalid")
++		}
++	}))
++	defer srv.Close()
++	source := srv.URL + "/ok?v=2&format=json"
++	if err := updateCatalog(srv.Client(), source, path); err != nil {
++		t.Fatal(err)
++	}
++	if err := updateCatalog(srv.Client(), srv.URL+"/bad", path); err == nil {
++		t.Fatal("invalid update accepted")
++	}
++	d := loadDirectory(path)
++	if d.Source != source || d.DefaultSource != catalogURL {
++		t.Fatalf("source changed after failed update: %s", d.Source)
++	}
++	if len(d.Servers) != 6 || d.Updated == 0 {
++		t.Fatalf("unexpected directory %d", len(d.Servers))
++	}
++	if _, err := parseCatalog(make([]byte, catalogLimit+1)); err == nil {
++		t.Fatal("oversized list")
++	}
++	for _, s := range []string{"http://a.example", "https://localhost:8080", "https://user@host.example", "https://host.example/x?socks5=1", "https://example.org/$(id)"} {
++		if _, err := parseEndpoint(s, "https", "1.2.3.4"); err == nil {
++			t.Error(s)
++		}
++	}
++	for _, arg := range []string{"no", d.Servers[0].ID + "," + d.Servers[0].ID, "1,2,3,4,5"} {
++		if catalogCommand(d, arg, io.Discard) == nil {
++			t.Error(arg)
++		}
++	}
++}
++
++func TestCatalogSnapshot(t *testing.T) {
++	path := os.Getenv("MOSDNS_TEST_DIRECTORY")
++	if path == "" {
++		t.Skip("optional downloaded JSON fixture")
++	}
++	d := loadDirectory(path)
++	if d.Warning != "" || d.Updated == 0 || d.Source != catalogURL {
++		t.Fatal("invalid downloaded directory")
++	}
++	counts := map[string]int{}
++	for _, s := range d.Servers {
++		counts[s.Protocol]++
++		if _, err := parseFastUpstream(s.Address); err != nil {
++			t.Fatal(err)
++		}
++	}
++	t.Logf("%d endpoints: %v", len(d.Servers), counts)
++}
++
++func TestCatalogBatch(t *testing.T) {
++	cert, err := utils.GenerateCertificate("dns.example")
++	if err != nil {
++		t.Fatal(err)
++	}
++	ca := filepath.Join(t.TempDir(), "ca.pem")
++	if err = os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0600); err != nil {
++		t.Fatal(err)
++	}
++	old := opt
++	opt = &Opt{CA: []string{ca}}
++	defer func() { opt = old }()
++	cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
++	reply := func(q *dns.Msg) *dns.Msg {
++		r := new(dns.Msg).SetReply(q)
++		r.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(192, 0, 2, 3)}}
++		return r
++	}
++	h := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		wire, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
++		q := new(dns.Msg)
++		if q.Unpack(wire) != nil {
++			w.WriteHeader(400)
++			return
++		}
++		b, _ := reply(q).Pack()
++		w.Header().Set("Content-Type", "application/dns-message")
++		w.Write(b)
++	}))
++	h.TLS = cfg.Clone()
++	h.StartTLS()
++	defer h.Close()
++	l, err := tls.Listen("tcp", "127.0.0.1:0", cfg.Clone())
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := &dns.Server{Listener: l, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(reply(q)) })}
++	go srv.ActivateAndServe()
++	defer srv.Shutdown()
++	qc := cfg.Clone()
++	qc.NextProtos = []string{"doq"}
++	listener, err := quic.ListenAddr("127.0.0.1:0", qc, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	go func() {
++		conn, e := listener.Accept(ctx)
++		if e != nil {
++			return
++		}
++		for i := 0; i < 3; i++ {
++			s, e := conn.AcceptStream(ctx)
++			if e != nil {
++				return
++			}
++			b, e := io.ReadAll(s)
++			q := new(dns.Msg)
++			if e != nil || len(b) < 14 || q.Unpack(b[2:]) != nil {
++				return
++			}
++			wire, _ := reply(q).Pack()
++			binary.BigEndian.PutUint16(b, uint16(len(wire)))
++			s.Write(append(b[:2], wire...))
++			s.Close()
++		}
++	}()
++	d := directory{Servers: []endpoint{
++		{ID: "1", Address: "https://dns.example/dns-query?netaddr=" + h.Listener.Addr().String()},
++		{ID: "2", Address: "tls://dns.example?netaddr=" + l.Addr().String()},
++		{ID: "3", Address: "quic://dns.example?netaddr=" + listener.Addr().String()},
++		{ID: "4", Address: "https://wrong.example/dns-query?netaddr=" + h.Listener.Addr().String()},
++	}}
++	for i, entry := range d.Servers {
++		e, err := parseEndpoint(entry.Address, "", "")
++		if err != nil {
++			t.Fatal(err)
++		}
++		e.ID = entry.ID
++		d.Servers[i] = e
++	}
++	var buf bytes.Buffer
++	if err := catalogCommand(d, "1,2,3,4", &buf); err != nil {
++		t.Fatal(err)
++	}
++	var results []measurement
++	if err := json.Unmarshal(buf.Bytes(), &results); err != nil || len(results) != 4 {
++		t.Fatal(buf.String())
++	}
++	for i, r := range results {
++		if i < 3 && (r.Success != 3 || r.Error != "") {
++			t.Errorf("probe %+v", r)
++		}
++		if i == 3 && (r.Success != 0 || !strings.Contains(r.Error, "x509")) {
++			t.Errorf("bad certificate %+v", r)
++		}
++	}
++}
++
++func TestManualDirectory(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "servers.json")
++	file := manualPath(path)
++	if d := loadDirectory(path); d.Servers == nil || len(d.Servers) != 0 {
++		t.Fatal("expected empty directory")
++	}
++	add := "tls://dns.example:8853?netaddr=9.9.9.9\r\nquic://a.example?netaddr=[2606:4700:4700::1111]:784\nhttps://dns.example:8443/custom?netaddr=1.1.1.1\nquic://dns.example:8853\ntls://dns.example?netaddr=9.9.9.9:8853"
++	if err := changeManual(file, "manual", add); err != nil {
++		t.Fatal(err)
++	}
++	if err := changeManual(file, "manual", add); err != nil {
++		t.Fatal(err)
++	}
++	for _, bad := range []string{"tls://dns.example:65536", "quic://dns.example:0", "tls://dns.example:443?netaddr=9.9.9.9:853", "https://example.org/dns-query?socks5=x", "tls://dns.example?netaddr=foo", "bad"} {
++		if err := changeManual(file, "manual", "tls://test.example\n"+bad); err == nil || !strings.Contains(err.Error(), "line 2") {
++			t.Fatal(bad, err)
++		}
++	}
++	d := loadDirectory(path)
++	if len(d.Servers) != 4 || d.ManualCount != 4 || d.ManualWarning != "" {
++		t.Fatal(d)
++	}
++	for i, want := range []string{"tls://dns.example?netaddr=9.9.9.9:8853", "quic://a.example?netaddr=[2606:4700:4700::1111]:784", "https://dns.example:8443/custom?netaddr=1.1.1.1:8443", "quic://dns.example:8853"} {
++		if d.Servers[i].Address != want {
++			t.Fatal(d.Servers[i])
++		}
++	}
++	if err := os.WriteFile(path, []byte(`{"servers":[{"name":"online","ipv4":["9.9.9.9"],"dot":"dns.example:8853","doq":"quic://a.example:784","doh":"https://dns.example:8443/custom"}]}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	d = loadDirectory(path)
++	if len(d.Servers) != 6 || !d.Servers[0].Manual || d.Servers[4].Port != 8443 || d.Servers[5].Port != 784 {
++		t.Fatal(d)
++	}
++	if err := changeManual(file, "remove", d.Servers[0].ID); err != nil {
++		t.Fatal(err)
++	}
++	if d = loadDirectory(path); len(d.Servers) != 6 || d.ManualCount != 3 || d.Servers[4].Manual || d.Servers[4].Port != 8853 {
++		t.Fatal(d)
++	}
++}
++
++func TestCatalogRegions(t *testing.T) {
++	d := directory{Servers: []endpoint{{IP: "223.5.5.5"}, {IP: "9.9.9.9"}, {IP: "2400:3200::1"}, {IP: "2606:4700:4700::1111"}, {IP: "192.168.1.1"}, {IP: "fd00::1"}, {IP: "127.0.0.1"}, {}}}
++	check := func(warning bool, want ...string) {
++		t.Helper()
++		if d.RegionWarning != warning {
++			t.Fatalf("RegionWarning=%v", d.RegionWarning)
++		}
++		for i, expected := range want {
++			if s := d.Servers[i]; s.Region != expected {
++				t.Errorf("%s: region %s, expected %s", s.IP, s.Region, expected)
++			}
++		}
++	}
++	dir := t.TempDir()
++	path := filepath.Join(dir, "missing.dat")
++	d.setRegions(path)
++	check(true, "unknown", "unknown", "unknown", "unknown", "local", "local", "local", "unknown")
++	if err := os.WriteFile(path, []byte("broken"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	d.setRegions(path)
++	check(true, "unknown", "unknown", "unknown", "unknown", "local", "local", "local", "unknown")
++	// GeoIPList with a single CN IPv4 network 223.5.5.0/24.
++	path = filepath.Join(dir, "v4.dat")
++	if err := os.WriteFile(path, []byte{10, 14, 10, 2, 'C', 'N', 18, 8, 10, 4, 223, 5, 5, 0, 16, 24}, 0600); err != nil {
++		t.Fatal(err)
++	}
++	d.setRegions(path)
++	check(false, "cn", "noncn", "unknown", "unknown", "local", "local", "local", "unknown")
++	if path := os.Getenv("MOSDNS_TEST_CN"); path != "" {
++		d.setRegions(path)
++		check(false, "cn", "noncn", "cn", "noncn", "local", "local", "local", "unknown")
++	}
++}
