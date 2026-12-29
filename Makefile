@@ -8,9 +8,11 @@ PKG_NAME:=mosdns-cn
 PKG_VERSION:=1.4.0
 PKG_RELEASE:=10
 
-PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
-PKG_SOURCE_URL:=https://codeload.github.com/IrineSistiana/mosdns-cn/tar.gz/v${PKG_VERSION}?
-PKG_HASH:=skip
+PKG_SOURCE_VERSION:=461f20f625af3d4be6fca5cb7c9450cf9805dc34
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_VERSION).tar.gz
+PKG_SOURCE_URL:=https://codeload.github.com/NagaseKouichi/mosdns-cn/tar.gz/$(PKG_SOURCE_VERSION)?
+PKG_HASH:=a347aa26bcdf5aa06fa795092d36e2c00f49183b560bcd96416cbbf822a2c817
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_VERSION)
 
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILE:=LICENSE
@@ -52,7 +54,7 @@ define Package/mosdns-cn
   SECTION:=net
   CATEGORY:=Network
   TITLE:=mosdns-cn, another simple to use DNS dispatcher/forwarder
-  URL:=https://github.com/IrineSistiana/mosdns-cn
+  URL:=https://github.com/NagaseKouichi/mosdns-cn
   DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle
 endef
 

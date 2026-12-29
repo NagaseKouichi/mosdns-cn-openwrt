@@ -1,6 +1,6 @@
 mosdns-cn for openwrt
 
-构建时会依次将 `patches/100-doq.patch` 、`patches/110-dns-catalog.patch` 和 `patches/120-query-monitor.patch` 应用到 v1.4.0 源码。沿用该版本的 Go 1.18 工具链。安装时会引入 `ca-bundle` 用于校验上游证书和在线目录的 HTTPS 连接。
+构建时直接下载 [NagaseKouichi/mosdns-cn](https://github.com/NagaseKouichi/mosdns-cn) 中由 `PKG_SOURCE_VERSION` 指定的提交，使用 `PKG_HASH` 校验源码归档的 SHA256，沿用 Go 1.18 工具链。安装时会引入 `ca-bundle` 用于校验上游证书和在线目录的 HTTPS 连接。
 
 在 LuCI 的本地或远程上游列表填写完整地址，或在 `/etc/config/mosdns-cn` 的现有配置段中设置，例如
 
