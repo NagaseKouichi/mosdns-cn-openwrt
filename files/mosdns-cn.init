@@ -98,6 +98,20 @@ start_instance() {
 	procd_set_param nice -5
 	procd_set_param limits nofile="65535 65535"
 	procd_set_param command /usr/bin/mosdns-cn --local-domain "/etc/mosdns-cn/local-domain.txt" --remote-domain "/etc/mosdns-cn/remote-domain.txt"
+	procd_append_param command --monitor-socket /var/run/mosdns-cn.sock
+	local logging size fields field include
+	config_get_bool logging "$1" query_log 0
+	if [ "$logging" = 1 ]; then
+		config_get size "$1" query_log_size 1000
+		case "$size" in ''|*[!0-9]*) size=1000 ;; esac
+		[ "$size" -ge 1 ] && [ "$size" -le 10000 ] || size=1000
+		fields=
+		for field in client upstream duration answers; do
+			config_get_bool include "$1" "query_log_$field" 1
+			[ "$include" = 1 ] && fields="${fields:+$fields,}$field"
+		done
+		procd_append_param command --query-log --query-log-size "$size" --query-log-fields "${fields:-none}"
+	fi
 	append_parm $1 listen_addr "-s"
 	append_parm $1 cache_size "-c"
 	append_parm $1 lazy_cache_ttl "--lazy-cache-ttl"

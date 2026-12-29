@@ -1,0 +1,1208 @@
+diff --git a/main.go b/main.go
+--- a/main.go
++++ b/main.go
+@@ -55,6 +55,10 @@
+ var version = "dev/unknown"
+ 
+ type Opt struct {
++	MonitorSocket     string   `long:"monitor-socket" description:"Local Unix socket for upstream statistics and query history" yaml:"monitor_socket"`
++	QueryLog          bool     `long:"query-log" description:"Keep a bounded in-memory DNS query log" yaml:"query_log"`
++	QueryLogSize      int      `long:"query-log-size" default:"1000" description:"Query log capacity (1-10000)" yaml:"query_log_size"`
++	QueryLogFields    string   `long:"query-log-fields" default:"client,upstream,duration,answers" description:"Optional fields to retain, or none" yaml:"query_log_fields"`
+ 	CheckCN           string   `long:"check-cn" description:"Validate a downloaded CN GeoIP file and exit" yaml:"-"`
+ 	DNSCatalog        string   `long:"dns-catalog" description:"LuCI DNS directory: list, update, manual, remove or comma-separated endpoint IDs" yaml:"-"`
+ 	CatalogEntries    string   `long:"catalog-entries" description:"Manual DNS URLs or ID for removal" yaml:"-"`
+@@ -266,9 +270,35 @@
+ 	mlog.S().Infof("mosdns-cn ver: %s", version)
+ 	mlog.S().Infof("arch: %s, os: %s, go: %s", runtime.GOARCH, runtime.GOOS, runtime.Version())
+ 
+-	entry, err := initEntry()
++	var mon *monitor
++	if opt.QueryLog && opt.MonitorSocket == "" {
++		opt.MonitorSocket = "/var/run/mosdns-cn.sock"
++	}
++	if opt.MonitorSocket != "" {
++		size := 0
++		if opt.QueryLog {
++			size = opt.QueryLogSize
++		}
++		if opt.QueryLog && (size < 1 || size > 10000) {
++			mlog.S().Fatal("query-log-size must be 1-10000")
++		}
++		var err error
++		mon, err = newMonitor(size, opt.QueryLogFields)
++		if err != nil {
++			mlog.S().Fatal(err)
++		}
++	}
++	entry, err := initEntry(mon)
+ 	if err != nil {
+ 		mlog.S().Fatalf("failed to init entry, %v", err)
++	}
++	if mon != nil {
++		l, err := mon.listen(opt.MonitorSocket)
++		if err != nil {
++			mlog.S().Errorf("monitor socket unavailable: %v", err)
++		} else {
++			defer l.Close()
++		}
+ 	}
+ 	h := &dns_handler.DefaultHandler{
+ 		Logger: mlog.L().Named("dns_handler"),
+@@ -320,8 +350,14 @@
+ 	return o
+ }
+ 
+-func initEntry() (handler.ExecutableChainNode, error) {
++func initEntry(mon *monitor) (handler.ExecutableChainNode, error) {
+ 	route := make([]handler.Executable, 0)
++	mark := func(step handler.Executable, id uint) handler.Executable {
++		if mon == nil || len(mon.ring) == 0 {
++			return step
++		}
++		return markedStep{step, id}
++	}
+ 
+ 	if len(opt.Hosts) > 0 {
+ 		p, err := hosts.Init(handler.NewBP("hosts", hosts.PluginType), &hosts.Args{Hosts: addFilePrefix(opt.Hosts)})
+@@ -352,7 +388,7 @@
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to init cache, %w", err)
+ 		}
+-		route = append(route, p.(handler.Executable))
++		route = append(route, mark(p.(handler.Executable), cacheMark))
+ 	}
+ 
+ 	// init upstream
+@@ -361,7 +397,7 @@
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to parse upstream, %w", err)
+ 		}
+-		p, err := newForwarder("upstream", args)
++		p, err := mon.forwarder("upstream", args)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to init upstream, %w", err)
+ 		}
+@@ -382,7 +418,7 @@
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to parse local upstream, %w", err)
+ 		}
+-		p, err := newForwarder("local_upstream", args)
++		p, err := mon.forwarder("local_upstream", args)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to init local upstream, %w", err)
+ 		}
+@@ -393,7 +429,7 @@
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to parse remote upstream, %w", err)
+ 		}
+-		p, err = newForwarder("remote_upstream", args)
++		p, err = mon.forwarder("remote_upstream", args)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to init remote upstream, %w", err)
+ 		}
+@@ -435,7 +471,7 @@
+ 		case localIPMatcher != nil:
+ 			// forward local domain to local upstream.
+ 			if localDomainMatcher != nil {
+-				innerNode := handler.WrapExecutable(localFastForward)
++				innerNode := handler.WrapExecutable(mark(localFastForward, localDomainMark))
+ 				innerNode.LinkNext(handler.WrapExecutable(&end{}))
+ 				node := &executable_seq.IfNode{
+ 					ConditionMatcher: localDomainMatcher,
+@@ -446,7 +482,7 @@
+ 
+ 			// forward remote domain to remote upstream.
+ 			if remoteDomainMatcher != nil {
+-				innerNode := handler.WrapExecutable(remoteFastForward)
++				innerNode := handler.WrapExecutable(mark(remoteFastForward, remoteDomainMark))
+ 				innerNode.LinkNext(handler.WrapExecutable(&end{}))
+ 				node := &executable_seq.IfNode{
+ 					ConditionMatcher: remoteDomainMatcher,
+@@ -457,7 +493,7 @@
+ 
+ 			// forward non A/AAAA query to local upstream.
+ 			m := executable_seq.NagateMatcher(msg_matcher.NewQTypeMatcher(elem.NewIntMatcher([]int{1, 28})))
+-			innerNode := handler.WrapExecutable(localFastForward)
++			innerNode := handler.WrapExecutable(mark(localFastForward, nonAddressMark))
+ 			innerNode.LinkNext(handler.WrapExecutable(&end{}))
+ 			node := &executable_seq.IfNode{
+ 				ConditionMatcher: m,
+@@ -466,7 +502,7 @@
+ 			route = append(route, node)
+ 
+ 			// distinguish local domain by ip
+-			primaryRoot := handler.WrapExecutable(localFastForward)
++			primaryRoot := handler.WrapExecutable(mark(localFastForward, localIPMark))
+ 			primaryIf := &executable_seq.IfNode{
+ 				ConditionMatcher: executable_seq.NagateMatcher(localIPMatcher),
+ 				ExecutableNode:   handler.WrapExecutable(&dropResponse{}),
+@@ -479,7 +515,7 @@
+ 			}
+ 			c := &executable_seq.FallbackConfig{
+ 				Primary:       primaryRoot,
+-				Secondary:     handler.WrapExecutable(remoteFastForward),
++				Secondary:     handler.WrapExecutable(mark(remoteFastForward, fallbackMark)),
+ 				FastFallback:  localLatency,
+ 				AlwaysStandby: true,
+ 			}
+@@ -490,7 +526,7 @@
+ 			route = append(route, fallbackNode)
+ 		case localDomainMatcher != nil && remoteDomainMatcher == nil:
+ 			// forward local domain to local upstream.
+-			innerNode := handler.WrapExecutable(localFastForward)
++			innerNode := handler.WrapExecutable(mark(localFastForward, localDomainMark))
+ 			innerNode.LinkNext(handler.WrapExecutable(&end{}))
+ 			node := &executable_seq.IfNode{
+ 				ConditionMatcher: localDomainMatcher,
+@@ -501,7 +537,7 @@
+ 			route = append(route, remoteFastForward)
+ 		case remoteDomainMatcher != nil && localDomainMatcher == nil:
+ 			// forward remote domain to remote upstream.
+-			innerNode := handler.WrapExecutable(remoteFastForward)
++			innerNode := handler.WrapExecutable(mark(remoteFastForward, remoteDomainMark))
+ 			innerNode.LinkNext(handler.WrapExecutable(&end{}))
+ 			node := &executable_seq.IfNode{
+ 				ConditionMatcher: remoteDomainMatcher,
+@@ -536,6 +572,9 @@
+ 
+ 	load_cache.GetCache().Purge()
+ 	debug.FreeOSMemory()
++	if mon != nil {
++		return handler.WrapExecutable(&observedEntry{mon, entry}), nil
++	}
+ 	return entry, nil
+ }
+ 
+diff --git a/forward.go b/forward.go
+--- a/forward.go
++++ b/forward.go
+@@ -5,6 +5,7 @@
+ 	"crypto/x509"
+ 	"fmt"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/IrineSistiana/mosdns/v3/dispatcher/handler"
+ 	"github.com/IrineSistiana/mosdns/v3/dispatcher/pkg/bundled_upstream"
+@@ -22,7 +23,7 @@
+ 	bp := handler.NewBP(name, fastforward.PluginType)
+ 	for _, c := range args.Upstream {
+ 		if isDoQ(c.Addr) {
+-			return newDoQGroup(bp, args)
++			return newGroup(bp, args, nil, name)
+ 		}
+ 	}
+ 	return legacyForwarder(bp, args)
+@@ -36,8 +37,15 @@
+ 	return p.(handler.Executable), nil
+ }
+ 
++func (m *monitor) forwarder(name string, args *fastforward.Args) (handler.Executable, error) {
++	if m == nil {
++		return newForwarder(name, args)
++	}
++	return newGroup(handler.NewBP(name, fastforward.PluginType), args, m, name)
++}
++
+ // Use the v3 parallel selector across all protocols, preserving order and trust.
+-func newDoQGroup(bp *handler.BP, args *fastforward.Args) (handler.Executable, error) {
++func newGroup(bp *handler.BP, args *fastforward.Args, m *monitor, name string) (handler.Executable, error) {
+ 	var roots *x509.CertPool
+ 	var err error
+ 	if len(args.CA) > 0 {
+@@ -48,7 +56,10 @@
+ 	}
+ 	var servers []bundled_upstream.Upstream
+ 	for _, c := range args.Upstream {
+-		s := &groupServer{config: c}
++		s := &groupServer{config: c, monitor: m}
++		if m != nil {
++			s.slot = m.register(name, c)
++		}
+ 		if isDoQ(c.Addr) {
+ 			u, err := newDoQ(c, roots)
+ 			if err != nil {
+@@ -74,6 +85,8 @@
+ }
+ 
+ type groupServer struct {
++	monitor  *monitor
++	slot     int
+ 	config   *fastforward.UpstreamConfig
+ 	exchange func(context.Context, *dns.Msg) (*dns.Msg, error)
+ }
+@@ -81,7 +94,13 @@
+ func (s *groupServer) Address() string { return s.config.Addr }
+ func (s *groupServer) Trusted() bool   { return s.config.Trusted }
+ func (s *groupServer) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+-	return s.exchange(ctx, q)
++	if s.monitor == nil {
++		return s.exchange(ctx, q)
++	}
++	start := time.Now()
++	r, err := s.exchange(ctx, q)
++	s.monitor.exchange(ctx, s.slot, start, r, err)
++	return r, err
+ }
+ 
+ type forwardGroup struct {
+diff --git a/monitor.go b/monitor.go
+new file mode 100644
+--- /dev/null
++++ b/monitor.go
+@@ -0,0 +1,407 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"os"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/IrineSistiana/mosdns/v3/dispatcher/handler"
++	fastforward "github.com/IrineSistiana/mosdns/v3/dispatcher/plugin/executable/fast_forward"
++	"github.com/miekg/dns"
++)
++
++const pageSize = 50
++
++type queryRecord struct {
++	ID                                                  uint64
++	Time                                                int64
++	Client, Name, Type, Route, Upstream, Answer, Status string
++	Micros                                              int64
++	Slot                                                int
++}
++
++type upstreamStats struct {
++	Group, Address string
++	totals
++	history *windowHistory
++}
++
++type monitor struct {
++	mu                                  sync.Mutex
++	ring                                []queryRecord
++	count                               int
++	seq, epoch                          uint64
++	stats                               []upstreamStats
++	since                               int64
++	client, upstream, duration, answers bool
++}
++
++func newMonitor(limit int, fields string) (*monitor, error) {
++	if limit < 0 || limit > 10000 {
++		return nil, errors.New("query log capacity must be 0-10000")
++	}
++	m := &monitor{ring: make([]queryRecord, limit), since: time.Now().Unix()}
++	for _, f := range strings.Split(fields, ",") {
++		switch f {
++		case "client":
++			m.client = true
++		case "upstream":
++			m.upstream = true
++		case "duration":
++			m.duration = true
++		case "answers":
++			m.answers = true
++		case "", "none":
++		default:
++			return nil, fmt.Errorf("unknown query log field %q", f)
++		}
++	}
++	return m, nil
++}
++
++// Each configured slot is distinct, even when local and remote use the same IP.
++// Do not expose URL credentials, private DoH paths, or proxy parameters.
++func (m *monitor) register(group string, c *fastforward.UpstreamConfig) int {
++	address := "upstream"
++	if u, err := url.Parse(c.Addr); err == nil {
++		address = u.Scheme + "://" + u.Host
++		if c.DialAddr != "" {
++			address += "?netaddr=" + c.DialAddr
++		}
++	}
++	id := len(m.stats)
++	m.stats = append(m.stats, upstreamStats{Group: group, Address: address})
++	return id
++}
++
++type traceKey struct{}
++
++type replySource struct {
++	slot   int
++	minute uint32
++}
++
++// Only the exact reply retained by the outer routing chain counts as selected.
++// Parallel results and late completions share the monitor lock. No message
++// pointer is retained in the history, and cache refreshes run without a trace.
++type queryTrace struct {
++	sources map[*dns.Msg]replySource
++	epoch   uint64
++}
++
++func (m *monitor) exchange(ctx context.Context, id int, start time.Time, r *dns.Msg, err error) {
++	now := time.Now()
++	elapsed := now.Sub(start)
++	minute := uint32(now.Unix() / 60)
++	tr, _ := ctx.Value(traceKey{}).(*queryTrace)
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if tr != nil && err == nil && r != nil {
++		tr.sources[r] = replySource{id, minute}
++	}
++	if tr != nil && tr.epoch != m.epoch {
++		return
++	}
++	s := &m.stats[id]
++	delta := timeBucket{attempts: 1}
++	if err != nil || r == nil {
++		var ne net.Error
++		switch {
++		case errors.Is(err, context.Canceled):
++			delta.canceled = 1
++		case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
++			delta.timeouts = 1
++		default:
++			delta.failures = 1
++		}
++		s.record(minute, delta)
++		return
++	}
++	delta.replies = 1
++	delta.micros = uint64(elapsed.Microseconds())
++	if r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError {
++		delta.success = 1
++	} else {
++		delta.failures = 1
++	}
++	s.record(minute, delta)
++}
++
++type observedEntry struct {
++	m     *monitor
++	entry handler.ExecutableChainNode
++}
++
++func (e *observedEntry) Exec(ctx context.Context, q *handler.Context, next handler.ExecutableChainNode) error {
++	e.m.mu.Lock()
++	t := &queryTrace{sources: make(map[*dns.Msg]replySource), epoch: e.m.epoch}
++	e.m.mu.Unlock()
++	err := handler.ExecChainNode(context.WithValue(ctx, traceKey{}, t), q, e.entry)
++	e.m.finish(t, q, err)
++	return err
++}
++
++const (
++	cacheMark uint = 1 + iota
++	localDomainMark
++	remoteDomainMark
++	nonAddressMark
++	localIPMark
++	fallbackMark
++)
++
++type markedStep struct {
++	step handler.Executable
++	mark uint
++}
++
++func (s markedStep) Exec(ctx context.Context, q *handler.Context, next handler.ExecutableChainNode) error {
++	q.AddMark(s.mark)
++	return s.step.Exec(ctx, q, next)
++}
++
++func routeFor(q *handler.Context) string {
++	switch {
++	case q.Status() == handler.ContextStatusRejected:
++		return "blocked"
++	case q.HasMark(localDomainMark):
++		return "local_domain"
++	case q.HasMark(remoteDomainMark):
++		return "remote_domain"
++	case q.HasMark(nonAddressMark):
++		return "non_address"
++	case q.HasMark(localIPMark):
++		return "local_ip"
++	case q.HasMark(fallbackMark):
++		return "fallback"
++	}
++	return ""
++}
++
++func summarize(r *dns.Msg) string {
++	var b strings.Builder
++	for _, rr := range r.Answer {
++		var value string
++		switch a := rr.(type) {
++		case *dns.A:
++			value = a.A.String()
++		case *dns.AAAA:
++			value = a.AAAA.String()
++		case *dns.CNAME:
++			value = a.Target
++		case *dns.PTR:
++			value = a.Ptr
++		case *dns.MX:
++			value = a.Mx
++		case *dns.NS:
++			value = a.Ns
++		default:
++			continue
++		}
++		if b.Len()+len(value) > 256 {
++			b.WriteString("…")
++			break
++		}
++		if b.Len() > 0 {
++			b.WriteString(", ")
++		}
++		b.WriteString(value)
++	}
++	return b.String()
++}
++
++func (m *monitor) finish(t *queryTrace, q *handler.Context, err error) {
++	r := q.R()
++	if err != nil || q.Status() == handler.ContextStatusServerFailed {
++		r = nil
++	}
++	var row queryRecord
++	if len(m.ring) > 0 {
++		row.Time = q.StartTime().UnixMilli()
++		row.Route = routeFor(q)
++		if len(q.Q().Question) > 0 {
++			question := q.Q().Question[0]
++			row.Name = question.Name
++			row.Type = dns.Type(question.Qtype).String()
++		}
++		if m.client && q.ReqMeta().ClientIP != nil {
++			row.Client = q.ReqMeta().ClientIP.String()
++		}
++		if m.duration {
++			row.Micros = time.Since(q.StartTime()).Microseconds()
++		} else {
++			row.Micros = -1
++		}
++		if r == nil {
++			row.Status = "SERVFAIL"
++			if errors.Is(err, context.DeadlineExceeded) {
++				row.Status = "TIMEOUT"
++			}
++			if row.Route == "" {
++				row.Route = "failed"
++			}
++		} else {
++			row.Status = dns.RcodeToString[r.Rcode]
++			if row.Status == "" {
++				row.Status = fmt.Sprint(r.Rcode)
++			}
++			if m.answers {
++				row.Answer = summarize(r)
++			}
++		}
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if source, ok := t.sources[r]; ok {
++		id := source.slot
++		s := &m.stats[id]
++		if t.epoch == m.epoch {
++			// Attribute selection to the reply interval, even when fallback crosses a boundary.
++			s.record(source.minute, timeBucket{selected: 1})
++		}
++		if row.Route == "" {
++			row.Route = s.Group
++		}
++		if m.upstream {
++			row.Upstream = s.Address
++			row.Slot = id + 1
++		}
++	} else if row.Route == "" {
++		if q.HasMark(cacheMark) {
++			row.Route = "cache"
++		} else {
++			row.Route = "hosts"
++		}
++	}
++	if len(m.ring) == 0 {
++		return
++	}
++	m.seq++
++	row.ID = m.seq
++	m.ring[(m.seq-1)%uint64(len(m.ring))] = row
++	if m.count < len(m.ring) {
++		m.count++
++	}
++}
++
++type monitorRequest struct {
++	Window, Slot int
++	Action       string
++	Before       uint64
++	Search       string
++}
++type monitorPage struct {
++	Capacity, Count int
++	Since           int64
++	Stats           []upstreamStats
++	Rows            []queryRecord
++	More            bool
++}
++
++func (m *monitor) page(req monitorRequest) (monitorPage, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	switch req.Action {
++	case "clear":
++		for i := range m.ring {
++			m.ring[i] = queryRecord{}
++		}
++		m.count = 0
++	case "reset":
++		m.resetLocked(time.Now().Unix())
++	case "list":
++	default:
++		return monitorPage{}, errors.New("unknown action")
++	}
++	p := monitorPage{Capacity: len(m.ring), Count: m.count, Since: m.since, Stats: append([]upstreamStats{}, m.stats...), Rows: []queryRecord{}}
++	search := strings.ToLower(req.Search)
++	for i := m.seq; i > m.seq-uint64(m.count); i-- {
++		if req.Before > 0 && i >= req.Before {
++			continue
++		}
++		row := m.ring[(i-1)%uint64(len(m.ring))]
++		if search != "" && !strings.Contains(strings.ToLower(row.Name), search) && !strings.Contains(row.Client, search) && !strings.Contains(strings.ToLower(row.Upstream), search) && !strings.Contains(strings.ToLower(row.Status), search) && !strings.Contains(strings.ToLower(row.Answer), search) {
++			continue
++		}
++		if len(p.Rows) == pageSize {
++			p.More = true
++			break
++		}
++		p.Rows = append(p.Rows, row)
++	}
++	return p, nil
++}
++
++func (m *monitor) handle(conn net.Conn) {
++	defer conn.Close()
++	conn.SetDeadline(time.Now().Add(3 * time.Second))
++	var req monitorRequest
++	if json.NewDecoder(io.LimitReader(conn, 2048)).Decode(&req) != nil {
++		return
++	}
++	if req.Action == "stats" || req.Action == "reset" {
++		page, err := m.statistics(req, time.Now())
++		if err == nil {
++			json.NewEncoder(conn).Encode(page)
++		}
++		return
++	}
++	page, err := m.page(req)
++	if err == nil {
++		json.NewEncoder(conn).Encode(page)
++	}
++}
++
++// The parent directory is owned by root on OpenWrt. Never unlink a regular
++// file or a socket belonging to a running service.
++func (m *monitor) listen(path string) (net.Listener, error) {
++	if info, err := os.Lstat(path); err == nil {
++		if info.Mode()&os.ModeSocket == 0 {
++			return nil, errors.New("monitor path exists and is not a socket")
++		}
++		c, err := net.DialTimeout("unix", path, time.Second)
++		if err == nil {
++			c.Close()
++			return nil, errors.New("monitor socket is active")
++		}
++		if !errors.Is(err, syscall.ECONNREFUSED) {
++			return nil, err
++		}
++		if err = os.Remove(path); err != nil {
++			return nil, err
++		}
++	}
++	l, err := net.Listen("unix", path)
++	if err != nil {
++		return nil, err
++	}
++	if err = os.Chmod(path, 0600); err != nil {
++		l.Close()
++		return nil, err
++	}
++	go func() {
++		slots := make(chan struct{}, 4)
++		for {
++			c, err := l.Accept()
++			if err != nil {
++				return
++			}
++			select {
++			case slots <- struct{}{}:
++				go func() { defer func() { <-slots }(); m.handle(c) }()
++			default:
++				c.Close()
++			}
++		}
++	}()
++	return l, nil
++}
+diff --git a/monitor_test.go b/monitor_test.go
+new file mode 100644
+--- /dev/null
++++ b/monitor_test.go
+@@ -0,0 +1,276 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"runtime"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/IrineSistiana/mosdns/v3/dispatcher/handler"
++	"github.com/miekg/dns"
++)
++
++func testMonitor(t *testing.T, n int) *monitor {
++	t.Helper()
++	m, err := newMonitor(n, "client,upstream,duration,answers")
++	if err != nil {
++		t.Fatal(err)
++	}
++	return m
++}
++func snapshot(t *testing.T, m *monitor, action string) monitorPage {
++	t.Helper()
++	p, err := m.page(monitorRequest{Action: action})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
++func TestMonitorRing(t *testing.T) {
++	m := testMonitor(t, 1000)
++	if _, err := newMonitor(10001, ""); err == nil {
++		t.Fatal("oversize ring")
++	}
++	for i := 0; i < 1100; i++ {
++		q := handler.NewContext(new(dns.Msg).SetQuestion(fmt.Sprintf("q%d.test.", i), dns.TypeA), nil)
++		m.finish(&queryTrace{}, q, context.DeadlineExceeded)
++	}
++	p := snapshot(t, m, "list")
++	if p.Count != 1000 || p.Rows[0].ID != 1100 || p.Rows[0].Status != "TIMEOUT" || !p.More || len(p.Rows) != 50 {
++		t.Fatal("ring order")
++	}
++	p, _ = m.page(monitorRequest{Action: "list", Before: 103})
++	if len(p.Rows) != 2 || p.Rows[1].ID != 101 || p.More {
++		t.Fatal("oldest entries")
++	}
++	p, _ = m.page(monitorRequest{Action: "list", Search: "Q1099."})
++	if len(p.Rows) != 1 || p.Rows[0].ID != 1100 {
++		t.Fatal("search")
++	}
++	if snapshot(t, m, "clear").Count != 0 || m.ring[0].Name != "" {
++		t.Fatal("clear")
++	}
++	if _, err := m.page(monitorRequest{Action: "invalid"}); err == nil {
++		t.Fatal("action validation")
++	}
++}
++
++func monitorDNS(t *testing.T, answer string, ttl uint32) string {
++	t.Helper()
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
++		r := new(dns.Msg).SetReply(q)
++		r.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP(answer)}}
++		w.WriteMsg(r)
++	})}
++	go srv.ActivateAndServe()
++	t.Cleanup(func() { srv.Shutdown(); pc.Close() })
++	return "udp://" + pc.LocalAddr().String()
++}
++
++func TestMonitorRouting(t *testing.T) {
++	local, remote := monitorDNS(t, "203.0.113.1", 60), monitorDNS(t, "198.51.100.2", 60)
++	old := opt
++	defer func() { opt = old }()
++	dir, err := os.MkdirTemp(".", "test-monitor-*")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(dir) })
++	file := func(name, data string) string {
++		path := filepath.Join(dir, name)
++		if err := os.WriteFile(path, []byte(data+"\n"), 0600); err != nil {
++			t.Fatal(err)
++		}
++		return path
++	}
++	opt = &Opt{CacheSize: 64, LocalUpstream: []string{local}, RemoteUpstream: []string{remote}, LocalDomain: []string{file("local.txt", "local.test")}, RemoteDomain: []string{file("remote.txt", "remote.test")}, LocalIP: []string{file("net.txt", "192.0.2.0/24")}, LocalLatency: 500}
++	m := testMonitor(t, 5)
++	entry, err := initEntry(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	check := func(name, route, server, answer string) {
++		t.Helper()
++		q := handler.NewContext(new(dns.Msg).SetQuestion(name+".", dns.TypeA), &handler.RequestMeta{ClientIP: net.IPv4(192, 168, 1, 23)})
++		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++		defer cancel()
++		if err := handler.ExecChainNode(ctx, q, entry); err != nil {
++			t.Fatal(err)
++		}
++		p := snapshot(t, m, "list")
++		r := p.Rows[0]
++		if r.Route != route || r.Upstream != server || r.Answer != answer || r.Client != "192.168.1.23" || r.Type != "A" || r.Status != "NOERROR" {
++			t.Fatalf("%+v", r)
++		}
++	}
++	check("other.test", "fallback", remote, "198.51.100.2")
++	check("other.test", "cache", "", "198.51.100.2")
++	check("local.test", "local_domain", local, "203.0.113.1")
++	check("remote.test", "remote_domain", remote, "198.51.100.2")
++	p := snapshot(t, m, "list")
++	if len(p.Stats) != 2 || p.Stats[0].Attempts != 2 || p.Stats[0].Selected != 1 || p.Stats[1].Attempts != 2 || p.Stats[1].Selected != 2 {
++		t.Fatalf("%+v", p.Stats)
++	}
++	if snapshot(t, m, "reset").Count != 4 || snapshot(t, m, "list").Stats[1].Attempts != 0 {
++		t.Fatal("independent reset")
++	}
++}
++
++func TestMonitorCounters(t *testing.T) {
++	m := testMonitor(t, 0)
++	m.stats = []upstreamStats{{Group: "test"}}
++	var wg sync.WaitGroup
++	for i := 0; i < 40; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for _, err := range []error{context.Canceled, context.DeadlineExceeded, errors.New("failure")} {
++				m.exchange(context.Background(), 0, time.Now(), nil, err)
++			}
++			m.exchange(context.Background(), 0, time.Now(), &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: dns.RcodeNameError}}, nil)
++			m.page(monitorRequest{Action: "list"})
++		}()
++	}
++	wg.Wait()
++	p := snapshot(t, m, "list")
++	s := p.Stats[0]
++	if p.Count != 0 || s.Attempts != 160 || s.Success != 40 || s.Timeouts != 40 || s.Failures != 40 || s.Canceled != 40 || s.Selected != 0 {
++		t.Fatal(s)
++	}
++}
++
++func TestMonitorSocket(t *testing.T) {
++	m := testMonitor(t, 7)
++	c, s := net.Pipe()
++	defer c.Close()
++	go m.handle(s)
++	if err := json.NewEncoder(c).Encode(monitorRequest{Action: "list"}); err != nil {
++		t.Fatal(err)
++	}
++	var p monitorPage
++	if err := json.NewDecoder(c).Decode(&p); err != nil || p.Capacity != 7 {
++		t.Fatal(p, err)
++	}
++}
++
++func TestMonitorLazyRefresh(t *testing.T) {
++	old := opt
++	defer func() { opt = old }()
++	opt = &Opt{CacheSize: 20, LazyCacheTTL: 60, LazyCacheReplyTTL: 5, Upstream: []string{monitorDNS(t, "203.0.113.6", 1)}}
++	m, err := newMonitor(3, "none")
++	if err != nil {
++		t.Fatal(err)
++	}
++	entry, err := initEntry(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 2; i++ {
++		if i == 1 {
++			time.Sleep(1100 * time.Millisecond)
++		}
++		q := handler.NewContext(new(dns.Msg).SetQuestion("lazy.test.", dns.TypeA), &handler.RequestMeta{ClientIP: net.IPv4(1, 2, 3, 4)})
++		if err := handler.ExecChainNode(context.Background(), q, entry); err != nil {
++			t.Fatal(err)
++		}
++	}
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		p := snapshot(t, m, "list")
++		if p.Stats[0].Attempts == 2 {
++			r := p.Rows[0]
++			if r.Route != "cache" || p.Count != 2 || p.Stats[0].Selected != 1 || r.Client != "" || r.Answer != "" || r.Micros != -1 || p.Rows[1].Upstream != "" {
++				t.Fatal(p)
++			}
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("missing refresh: %+v", p)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++func TestMonitorParallelAttribution(t *testing.T) {
++	old := opt
++	defer func() { opt = old }()
++	a, b := monitorDNS(t, "203.0.113.5", 60), monitorDNS(t, "198.51.100.2", 60)
++	opt = &Opt{Upstream: []string{a, b}}
++	m := testMonitor(t, 30)
++	entry, err := initEntry(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 30; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			q := handler.NewContext(new(dns.Msg).SetQuestion("parallel.test.", dns.TypeA), nil)
++			if err := handler.ExecChainNode(ctx, q, entry); err != nil {
++				t.Error(err)
++			}
++		}()
++	}
++	wg.Wait()
++	p := snapshot(t, m, "list")
++	if len(p.Rows) != 30 || p.Stats[0].Selected+p.Stats[1].Selected != 30 {
++		t.Fatal(p.Stats)
++	}
++	for _, row := range p.Rows {
++		if (row.Answer != "203.0.113.5" || row.Upstream != a) && (row.Answer != "198.51.100.2" || row.Upstream != b) {
++			t.Fatal(row)
++		}
++	}
++}
++
++func TestMonitorUnix(t *testing.T) {
++	dir, err := os.MkdirTemp(".", "test-sock-*")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	path := filepath.Join(dir, "monitor.sock")
++	m := testMonitor(t, 10)
++	l, err := m.listen(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	if runtime.GOOS != "windows" {
++		info, err := os.Stat(path)
++		if err != nil || info.Mode().Perm() != 0600 {
++			t.Fatal(info, err)
++		}
++	}
++	if other, err := m.listen(path); err == nil {
++		other.Close()
++		t.Fatal("replaced live socket")
++	}
++	conn, err := net.DialTimeout("unix", path, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	conn.SetDeadline(time.Now().Add(3 * time.Second))
++	if err := json.NewEncoder(conn).Encode(monitorRequest{Action: "list"}); err != nil {
++		t.Fatal(err)
++	}
++	var p monitorPage
++	if err := json.NewDecoder(conn).Decode(&p); err != nil || p.Capacity != 10 {
++		t.Fatal(p, err)
++	}
++}
+diff --git a/windows_stats.go b/windows_stats.go
+new file mode 100644
+--- /dev/null
++++ b/windows_stats.go
+@@ -0,0 +1,157 @@
++package main
++
++import (
++	"errors"
++	"time"
++)
++
++// A single record represents one aligned time interval, not an individual
++// request. The tag distinguishes old slots even after a long idle period.
++type timeBucket struct {
++	tick                                                               uint32
++	attempts, success, failures, timeouts, canceled, selected, replies uint32
++	micros                                                             uint64
++}
++
++type windowHistory struct {
++	minute   [10]timeBucket
++	five     [12]timeBucket
++	halfHour [48]timeBucket
++}
++
++type totals struct {
++	Attempts, Success, Failures, Timeouts, Canceled, Selected, Replies, TotalMicros uint64
++}
++
++func (t *totals) add(b timeBucket) {
++	t.Attempts += uint64(b.attempts)
++	t.Success += uint64(b.success)
++	t.Failures += uint64(b.failures)
++	t.Timeouts += uint64(b.timeouts)
++	t.Canceled += uint64(b.canceled)
++	t.Selected += uint64(b.selected)
++	t.Replies += uint64(b.replies)
++	t.TotalMicros += b.micros
++}
++
++func recordBucket(ring []timeBucket, tick uint32, d timeBucket) {
++	b := &ring[tick%uint32(len(ring))]
++	if b.tick != tick {
++		*b = timeBucket{tick: tick}
++	}
++	b.attempts += d.attempts
++	b.success += d.success
++	b.failures += d.failures
++	b.timeouts += d.timeouts
++	b.canceled += d.canceled
++	b.selected += d.selected
++	b.replies += d.replies
++	b.micros += d.micros
++}
++
++func (s *upstreamStats) record(minute uint32, d timeBucket) {
++	s.totals.add(d)
++	if s.history == nil {
++		s.history = new(windowHistory)
++	}
++	h := s.history
++	recordBucket(h.minute[:], minute, d)
++	recordBucket(h.five[:], minute/5, d)
++	recordBucket(h.halfHour[:], minute/30, d)
++}
++
++func (s *upstreamStats) bucket(tick, step uint32) timeBucket {
++	if s.history == nil {
++		return timeBucket{}
++	}
++	var ring []timeBucket
++	switch step {
++	case 1:
++		ring = s.history.minute[:]
++	case 5:
++		ring = s.history.five[:]
++	case 30:
++		ring = s.history.halfHour[:]
++	}
++	b := ring[tick%uint32(len(ring))]
++	if b.tick != tick {
++		return timeBucket{}
++	}
++	return b
++}
++
++func windowSpec(minutes int) (step uint32, count int, err error) {
++	switch minutes {
++	case 5, 10:
++		return 1, minutes, nil
++	case 15, 30, 60:
++		return 5, minutes / 5, nil
++	case 360, 720, 1440:
++		return 30, minutes / 30, nil
++	case 0:
++		return 30, 48, nil // cumulative table + last 24h chart
++	default:
++		return 0, 0, errors.New("unsupported statistics window")
++	}
++}
++
++type serverSummary struct {
++	Group, Address string
++	totals
++	Recent totals
++}
++type statisticsPage struct {
++	Since, Now, Start  int64
++	Step, Window, Slot int
++	Stats              []serverSummary
++	Series             []totals
++}
++
++func (m *monitor) resetLocked(now int64) {
++	m.epoch++
++	for i, s := range m.stats {
++		m.stats[i] = upstreamStats{Group: s.Group, Address: s.Address}
++	}
++	m.since = now
++}
++
++// Only send one time series per request. Slot zero combines all configured
++// upstreams by adding their counts, so rates and means are weighted.
++func (m *monitor) statistics(req monitorRequest, now time.Time) (statisticsPage, error) {
++	step, count, err := windowSpec(req.Window)
++	if err != nil {
++		return statisticsPage{}, err
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if req.Slot < 0 || req.Slot > len(m.stats) {
++		return statisticsPage{}, errors.New("invalid upstream slot")
++	}
++	if req.Action == "reset" {
++		m.resetLocked(now.Unix())
++	}
++	minute := uint32(now.Unix() / 60)
++	first := minute/step - uint32(count-1)
++	p := statisticsPage{Since: m.since, Now: now.Unix(), Start: int64(first) * int64(step) * 60, Step: int(step) * 60, Window: req.Window, Slot: req.Slot, Stats: make([]serverSummary, len(m.stats)), Series: make([]totals, count)}
++	for i := range m.stats {
++		s := &m.stats[i]
++		row := &p.Stats[i]
++		row.Group, row.Address = s.Group, s.Address
++		for j := uint32(0); j < 5; j++ {
++			row.Recent.add(s.bucket(minute-j, 1))
++		}
++		if req.Window == 0 {
++			row.totals = s.totals
++		}
++		for j := range p.Series {
++			b := s.bucket(first+uint32(j), step)
++			if req.Window != 0 {
++				row.totals.add(b)
++			}
++			if req.Slot == 0 || req.Slot == i+1 {
++				p.Series[j].add(b)
++			}
++		}
++	}
++	return p, nil
++}
+diff --git a/windows_stats_test.go b/windows_stats_test.go
+new file mode 100644
+--- /dev/null
++++ b/windows_stats_test.go
+@@ -0,0 +1,99 @@
++package main
++
++import (
++	"encoding/json"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestWindowHistory(t *testing.T) {
++	m := testMonitor(t, 0)
++	m.stats = []upstreamStats{{Group: "local"}, {Group: "remote"}}
++	const end = 30000000 + 59
++	now := time.Unix(end*60+27, 0)
++	m.since = now.Unix() - 90000
++	for i := uint32(end - 1500); i <= end; i++ {
++		m.stats[0].record(i, timeBucket{attempts: 2, success: 1, timeouts: 1, replies: 1, micros: 900})
++		m.stats[1].record(i, timeBucket{attempts: 1, success: 1, replies: 1, selected: 1, micros: 30})
++	}
++	for _, n := range []int{5, 10, 15, 30, 60, 360, 720, 1440, 0} {
++		p, err := m.statistics(monitorRequest{Window: n}, now)
++		if err != nil {
++			t.Fatal(err)
++		}
++		points := map[int]int{5: 5, 10: 10, 15: 3, 30: 6, 60: 12, 360: 12, 720: 24, 1440: 48, 0: 48}
++		if len(p.Series) != points[n] || p.Start+int64(p.Step*len(p.Series)) != int64((end+1)*60) {
++			t.Fatal(n, p.Start, len(p.Series))
++		}
++		expected := uint64(n)
++		if n == 0 {
++			expected = 1501
++		}
++		if p.Stats[0].Attempts != expected*2 || p.Stats[0].Timeouts != expected || p.Stats[1].Selected != expected || p.Stats[0].Recent.Attempts != 10 {
++			t.Fatal(n, p.Stats)
++		}
++		for _, b := range p.Series {
++			k := uint64(p.Step / 60)
++			if b.Attempts != 3*k || b.Replies != 2*k || b.TotalMicros != 930*k {
++				t.Fatal(n, b)
++			}
++		}
++	}
++	p, _ := m.statistics(monitorRequest{Window: 10, Slot: 2}, now.Add(60*time.Second))
++	if p.Series[0].Attempts != 1 || p.Series[9].Attempts != 0 || p.Stats[1].Attempts != 9 {
++		t.Fatal(p)
++	}
++	for _, req := range []monitorRequest{{Window: 11}, {Slot: 3}, {Window: -1}, {Slot: -1}} {
++		if _, err := m.statistics(req, now); err == nil {
++			t.Fatal(req)
++		}
++	}
++	for _, n := range []int{5, 10, 60, 1440} {
++		p, _ := m.statistics(monitorRequest{Window: n}, now.Add(24*time.Hour))
++		if p.Stats[0].Attempts != 0 || p.Stats[1].Recent.Success != 0 {
++			t.Fatal("stale bucket", n)
++		}
++	}
++	m.stats[0].record(end+1440, timeBucket{attempts: 1, canceled: 1})
++	p, _ = m.statistics(monitorRequest{Window: 1440}, now.Add(24*time.Hour))
++	if p.Stats[0].Attempts != 1 || p.Series[47].Canceled != 1 {
++		t.Fatal(p.Stats)
++	}
++}
++
++func TestStatsWireAndReset(t *testing.T) {
++	m := testMonitor(t, 1)
++	m.stats = []upstreamStats{{Group: "test", Address: "tls://test"}}
++	m.count, m.seq = 1, 1
++	m.ring[0] = queryRecord{ID: 1, Name: "private.test"}
++	m.stats[0].record(uint32(time.Now().Unix()/60), timeBucket{attempts: 2, success: 1, canceled: 1})
++	for _, action := range []string{"stats", "reset"} {
++		c, s := net.Pipe()
++		go m.handle(s)
++		if err := json.NewEncoder(c).Encode(monitorRequest{Action: action, Window: 60}); err != nil {
++			t.Fatal(err)
++		}
++		var d struct {
++			Stats []struct {
++				Attempts int
++				Recent   struct{ Success int }
++			}
++			Series []struct{ Canceled int }
++			Rows   json.RawMessage
++		}
++		if err := json.NewDecoder(c).Decode(&d); err != nil {
++			t.Fatal(err)
++		}
++		c.Close()
++		if d.Rows != nil || len(d.Stats) != 1 || len(d.Series) != 12 {
++			t.Fatal(d)
++		}
++		if action == "stats" && (d.Stats[0].Attempts != 2 || d.Stats[0].Recent.Success != 1 || d.Series[11].Canceled != 1) {
++			t.Fatal(d)
++		}
++		if action == "reset" && (d.Stats[0].Attempts != 0 || d.Stats[0].Recent.Success != 0 || d.Series[11].Canceled != 0 || m.count != 1) {
++			t.Fatal(d)
++		}
++	}
++}
